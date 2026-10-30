@@ -6,7 +6,10 @@ $beforeProcess = $env:Path
 & (Join-Path $sourceRoot 'install.ps1') -InstallDir $testDir -SkipBuild -NoPath
 & (Join-Path $sourceRoot 'install.ps1') -InstallDir $testDir -SkipBuild -NoPath
 $output = & (Join-Path $testDir 'ymtui.exe') --version
-if ($LASTEXITCODE -ne 0 -or $output -notmatch '^ymtui 1\.0\.0$') { throw 'Installed executable validation failed.' }
+if ($LASTEXITCODE -ne 0) { throw 'Installed executable validation failed.' }
+$manifest = Get-Content -LiteralPath (Join-Path $sourceRoot 'Cargo.toml') -Raw
+if ($manifest -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'Package version not found.' }
+if ($output -cne "ymtui $($Matches[1])") { throw 'Installed executable version differs from Cargo.toml.' }
 # Unknown files must survive uninstall.
 $sentinel = Join-Path $testDir 'keep.txt'
 Set-Content -LiteralPath $sentinel -Value 'keep'

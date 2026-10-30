@@ -7,8 +7,11 @@ use reqwest::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
-    sync::Mutex,
+    collections::{HashMap, HashSet},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -17,6 +20,12 @@ pub struct Backend {
     uid: Mutex<Option<String>>,
     demo: bool,
     liked: Mutex<HashSet<String>>,
+    responses: Mutex<HashMap<String, (Instant, Value)>>,
+    likes_response: Mutex<Option<(Instant, Value)>>,
+    likes_fetch: Mutex<()>,
+    tracks_fetch: Mutex<()>,
+    cache_generation: AtomicU64,
+    tracks: Mutex<HashMap<String, (Instant, Track)>>,
 }
 #[derive(Clone, Debug)]
 pub struct Wave {
@@ -99,6 +108,12 @@ impl Backend {
             uid: Mutex::new(None),
             demo,
             liked: Mutex::new(["1".into(), "3".into()].into()),
+            responses: Mutex::new(HashMap::new()),
+            likes_response: Mutex::new(None),
+            likes_fetch: Mutex::new(()),
+            tracks_fetch: Mutex::new(()),
+            cache_generation: AtomicU64::new(0),
+            tracks: Mutex::new(HashMap::new()),
         })
     }
     fn url(path: &str) -> String {
@@ -124,10 +139,46 @@ impl Backend {
         Ok(v.get("result").cloned().unwrap_or(v))
     }
     fn get(&self, path: &str) -> Result<Value> {
-        self.response(self.http.get(Self::url(path)))
+        if path.ends_with("/likes/tracks") {
+            // Startup requests the home page and liked IDs concurrently. Share
+            // their result instead of downloading the whole library twice.
+            let _fetch = self.likes_fetch.lock().unwrap();
+            if let Some((_, value)) = &*self.likes_response.lock().unwrap() {
+                return Ok(value.clone());
+            }
+            let generation = self.cache_generation.load(Ordering::Relaxed);
+            let value = self.response(self.http.get(Self::url(path)))?;
+            let mut cached = self.likes_response.lock().unwrap();
+            if generation == self.cache_generation.load(Ordering::Relaxed) {
+                *cached = Some((Instant::now(), value.clone()));
+            }
+            return Ok(value);
+        }
+        if let Some((time, value)) = self.responses.lock().unwrap().get(path)
+            && time.elapsed() < Duration::from_secs(60)
+        {
+            return Ok(value.clone());
+        }
+        let value = self.response(self.http.get(Self::url(path)))?;
+        let mut cache = self.responses.lock().unwrap();
+        if cache.len() >= 48 {
+            cache.clear();
+        }
+        cache.insert(path.to_string(), (Instant::now(), value.clone()));
+        Ok(value)
+    }
+    pub fn clear_cache(&self) {
+        self.cache_generation.fetch_add(1, Ordering::Relaxed);
+        *self.likes_response.lock().unwrap() = None;
+        self.responses.lock().unwrap().clear();
+        self.tracks.lock().unwrap().clear();
     }
     fn post(&self, path: &str, value: Value) -> Result<Value> {
-        self.response(self.http.post(Self::url(path)).json(&value))
+        let result = self.response(self.http.post(Self::url(path)).json(&value));
+        if path.contains("/likes/") {
+            self.clear_cache();
+        }
+        result
     }
     fn uid(&self) -> Result<String> {
         let mut guard = self.uid.lock().unwrap();
@@ -143,16 +194,39 @@ impl Backend {
         Ok(uid)
     }
     fn resolve(&self, ids: Vec<String>) -> Result<Vec<Item>> {
-        let mut items = vec![];
-        for chunk in ids.chunks(100) {
+        let _fetch = self.tracks_fetch.lock().unwrap();
+        let generation = self.cache_generation.load(Ordering::Relaxed);
+        let mut available: HashMap<String, Track> = {
+            let cache = self.tracks.lock().unwrap();
+            ids.iter()
+                .filter_map(|id| cache.get(id).map(|(_, track)| (id.clone(), track.clone())))
+                .collect()
+        };
+        let missing: Vec<_> = ids
+            .iter()
+            .filter(|id| !available.contains_key(*id))
+            .cloned()
+            .collect();
+        for chunk in missing.chunks(100) {
             let v = self.response(
                 self.http
                     .post(Self::url("/tracks"))
                     .form(&[("track-ids", chunk.join(","))]),
             )?;
-            items.extend(track_items(&v));
+            let mut cache = self.tracks.lock().unwrap();
+            for item in track_items(&v) {
+                if let Item::Track(track) = item {
+                    if generation == self.cache_generation.load(Ordering::Relaxed) {
+                        cache.insert(track.id.clone(), (Instant::now(), track.clone()));
+                    }
+                    available.insert(track.id.clone(), track);
+                }
+            }
         }
-        Ok(items)
+        Ok(ids
+            .iter()
+            .filter_map(|id| available.get(id).cloned().map(Item::Track))
+            .collect())
     }
     pub fn liked_ids(&self) -> Result<HashSet<String>> {
         if self.demo {
@@ -407,6 +481,7 @@ impl Backend {
             }
             return Ok(());
         }
+        let _fetch = self.likes_fetch.lock().unwrap();
         self.response(
             self.http
                 .post(Self::url(&format!(
@@ -416,7 +491,21 @@ impl Backend {
                 )))
                 .form(&[("track-ids", id)]),
         )?;
+        self.update_cached_like(id, liked);
         Ok(())
+    }
+    fn update_cached_like(&self, id: &str, liked: bool) {
+        let mut cache = self.likes_response.lock().unwrap();
+        if let Some((_, value)) = cache.as_mut() {
+            if let Some(tracks) = value["library"]["tracks"].as_array_mut() {
+                tracks.retain(|track| string(&track["id"]) != id);
+                if liked {
+                    tracks.insert(0, json!({"id": id}));
+                }
+            } else {
+                *cache = None;
+            }
+        }
     }
     pub fn stream(&self, id: &str) -> Result<String> {
         if self.demo {
@@ -685,6 +774,80 @@ pub fn login() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn track_cache_preserves_requested_order_without_network() {
+        let backend = Backend::new(None, false).unwrap();
+        let tracks = demo_tracks();
+        for track in &tracks {
+            backend
+                .tracks
+                .lock()
+                .unwrap()
+                .insert(track.id.clone(), (Instant::now(), track.clone()));
+        }
+        let ids = vec![
+            tracks[1].id.clone(),
+            tracks[0].id.clone(),
+            tracks[1].id.clone(),
+        ];
+        let result = backend.resolve(ids.clone()).unwrap();
+        let resolved: Vec<_> = result
+            .into_iter()
+            .filter_map(|item| {
+                if let Item::Track(t) = item {
+                    Some(t.id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(resolved, ids);
+    }
+    #[test]
+    fn liked_library_survives_old_ttl_and_updates_without_network() {
+        let backend = Backend::new(None, false).unwrap();
+        *backend.uid.lock().unwrap() = Some("test".into());
+        let old = Instant::now() - Duration::from_secs(3600);
+        let tracks = demo_tracks();
+        *backend.likes_response.lock().unwrap() = Some((
+            old,
+            json!({
+                "library": {"tracks": [{"id": tracks[0].id}, {"id": tracks[1].id}]}
+            }),
+        ));
+        for track in &tracks {
+            backend
+                .tracks
+                .lock()
+                .unwrap()
+                .insert(track.id.clone(), (old, track.clone()));
+        }
+        for _ in 0..2 {
+            let page = backend.page(Route::Liked).unwrap();
+            assert_eq!(page.items.len(), 2);
+            assert_eq!(page.items[0].title(), tracks[0].title);
+        }
+        backend.update_cached_like(&tracks[0].id, false);
+        backend.update_cached_like(&tracks[2].id, true);
+        backend.update_cached_like(&tracks[2].id, true);
+        let page = backend.page(Route::Liked).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].title(), tracks[2].title);
+        let ids = backend.liked_ids().unwrap();
+        assert!(!ids.contains(&tracks[0].id));
+        assert!(ids.contains(&tracks[2].id));
+    }
+    #[test]
+    fn refresh_clears_all_caches_without_waiting_for_network_lock() {
+        let backend = Backend::new(None, false).unwrap();
+        *backend.likes_response.lock().unwrap() =
+            Some((Instant::now(), json!({"library":{"tracks":[]}})));
+        assert!(backend.get("/users/test/likes/tracks").is_ok());
+        let _network = backend.likes_fetch.lock().unwrap();
+        backend.clear_cache();
+        assert!(backend.likes_response.lock().unwrap().is_none());
+        assert_eq!(backend.cache_generation.load(Ordering::Relaxed), 1);
+    }
     #[test]
     fn numeric_ids_and_collaborators_survive() {
         let t = track(

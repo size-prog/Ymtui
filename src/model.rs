@@ -31,6 +31,16 @@ impl Track {
             .collect::<Vec<_>>()
             .join(", ")
     }
+    pub fn share_url(&self) -> String {
+        if self.album.id.is_empty() {
+            format!("https://music.yandex.ru/track/{}", self.id)
+        } else {
+            format!(
+                "https://music.yandex.ru/album/{}/track/{}",
+                self.album.id, self.id
+            )
+        }
+    }
     pub fn duration(&self) -> f64 {
         self.duration_ms as f64 / 1000.0
     }
@@ -248,6 +258,20 @@ impl PlaybackQueue {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn share_links_support_tracks_with_and_without_albums() {
+        let mut track = super::Track {
+            id: "42".into(),
+            ..Default::default()
+        };
+        assert_eq!(track.share_url(), "https://music.yandex.ru/track/42");
+        track.album.id = "7".into();
+        assert_eq!(
+            track.share_url(),
+            "https://music.yandex.ru/album/7/track/42"
+        );
+    }
+
     use super::*;
     fn queue() -> PlaybackQueue {
         let mut q = PlaybackQueue::default();

@@ -66,9 +66,19 @@ jobs:
           $files = @('./dist/ymtui-windows-x64.zip', './dist/ymtui-windows-x64.zip.sha256', './dist/install-online.ps1')
           gh release view $tag --json tagName *> $null
           if ($LASTEXITCODE -eq 0) {
+            $existing = gh release view $tag --json isDraft,assets | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw 'Could not inspect existing release.' }
+            # Preserve files already published manually by the repository owner.
+            if (-not $existing.isDraft) {
+              foreach ($file in $files) {
+                if ((Split-Path $file -Leaf) -notin $existing.assets.name) { throw "Published release is missing $file" }
+              }
+              Write-Host 'Published release already has all assets; keeping them unchanged.'
+              exit 0
+            }
             gh release upload $tag @files --clobber
           } else {
-            gh release create $tag @files --draft --verify-tag --title "ymtui $tag — первый релиз" --notes-file RELEASE_NOTES.md
+            gh release create $tag @files --draft --verify-tag --title "ymtui $tag — обновление" --notes-file RELEASE_NOTES.md
           }
           if ($LASTEXITCODE -ne 0) { throw 'Release upload failed.' }
     permissions:

@@ -1,7 +1,11 @@
 mod api;
 mod app;
 mod audio;
+mod clipboard;
 mod config;
+mod cover;
+mod discord;
+mod equalizer;
 mod media;
 mod model;
 mod ui;

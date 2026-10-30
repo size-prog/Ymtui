@@ -69,6 +69,10 @@ pub enum Hit {
     Back,
     Forward,
     Category(usize),
+    Settings,
+    Setting(usize),
+    Equalizer,
+    EqSetting(usize),
 }
 enum Reply {
     Page(u64, Result<Page>),
@@ -77,8 +81,10 @@ enum Reply {
     Like(String, bool, Result<()>),
     Feedback(Result<()>),
     LikedIds(Result<HashSet<String>>),
+    Shared(Result<()>),
 }
 pub const CATEGORIES: [&str; 5] = ["Все", "Жанры", "Настроения", "Занятия", "Другое"];
+pub const SETTINGS_COUNT: usize = 16;
 #[derive(Clone)]
 struct View {
     page: Page,
@@ -102,6 +108,19 @@ pub struct App {
     pub show_queue: bool,
     pub queue_visible: bool,
     pub help: bool,
+    pub settings_open: bool,
+    pub settings_selected: usize,
+    pub equalizer_open: bool,
+    pub equalizer_selected: usize,
+    pub equalizer: crate::equalizer::Equalizer,
+    pub discord_rpc: bool,
+    pub discord: crate::discord::Discord,
+    pub theme: crate::config::Theme,
+    pub visual: crate::config::Visual,
+    pub lightning: bool,
+    pub show_cover: bool,
+    pub covers: crate::cover::Covers,
+    pub animation_started: Instant,
     pub input: Option<String>,
     pub input_global: bool,
     pub input_cursor: usize,
@@ -140,7 +159,10 @@ impl App {
         let backend = Arc::new(Backend::new(token, demo)?);
         let (tx, rx) = mpsc::channel();
         let prefs = Preferences::load();
-        let audio = Audio::new(demo, prefs.volume)?;
+        let mut audio = Audio::new(demo, prefs.volume)?;
+        let mut equalizer = prefs.equalizer;
+        equalizer.sanitize();
+        audio.set_equalizer(&equalizer)?;
         let (media, warning) = if no_media || demo {
             (None, None)
         } else {
@@ -165,6 +187,19 @@ impl App {
             show_queue: prefs.show_queue,
             queue_visible: prefs.show_queue,
             help: false,
+            settings_open: false,
+            settings_selected: 0,
+            equalizer_open: false,
+            equalizer_selected: 0,
+            equalizer,
+            discord_rpc: prefs.discord_rpc,
+            discord: crate::discord::Discord::new(demo),
+            theme: prefs.theme,
+            visual: prefs.visual,
+            lightning: prefs.lightning,
+            show_cover: prefs.show_cover,
+            covers: crate::cover::Covers::new(),
+            animation_started: now,
             input: None,
             input_global: true,
             input_cursor: 0,
@@ -593,6 +628,16 @@ impl App {
             ));
         });
     }
+    fn share(&mut self) {
+        let Some(track) = self.selected_track() else {
+            self.message("Выберите трек для копирования ссылки".into(), false);
+            return;
+        };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Reply::Shared(crate::clipboard::copy(&track.share_url())));
+        });
+    }
     fn like(&mut self) {
         if !self.likes_ready {
             self.message(
@@ -616,6 +661,12 @@ impl App {
         });
     }
     pub fn pump(&mut self) {
+        let cover = if self.show_cover && self.covers.supported() {
+            self.queue.current().map(|t| t.cover.as_str())
+        } else {
+            None
+        };
+        self.covers.update(cover);
         while let Ok(reply) = self.rx.try_recv() {
             match reply {
                 Reply::Page(id, result) if id == self.page_generation => {
@@ -729,6 +780,10 @@ impl App {
                         Err(e) => self.message(e.to_string(), true),
                     }
                 }
+                Reply::Shared(result) => match result {
+                    Ok(()) => self.message("Ссылка на трек скопирована".into(), false),
+                    Err(e) => self.message(format!("Не удалось скопировать ссылку: {e}"), true),
+                },
                 Reply::LikedIds(result) => match result {
                     Ok(ids) => {
                         self.liked = ids;
@@ -829,6 +884,8 @@ impl App {
             return;
         }
         self.last_media = Instant::now();
+        self.discord
+            .publish(self.discord_rpc, self.queue.current(), &self.audio);
         if let Some(media) = self.media.as_mut() {
             let track = self.queue.current();
             let id = track.map(|t| t.id.as_str()).unwrap_or("");
@@ -936,6 +993,51 @@ impl App {
             }
             return;
         }
+        if self.equalizer_open {
+            match code {
+                KeyCode::Esc | KeyCode::F(3) => self.equalizer_open = false,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.equalizer_selected = (self.equalizer_selected + crate::equalizer::ROWS - 1)
+                        % crate::equalizer::ROWS
+                }
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                    self.equalizer_selected = (self.equalizer_selected + 1) % crate::equalizer::ROWS
+                }
+                KeyCode::Home => self.equalizer_selected = 0,
+                KeyCode::End => self.equalizer_selected = crate::equalizer::ROWS - 1,
+                KeyCode::PageDown => {
+                    self.equalizer_selected =
+                        (self.equalizer_selected + 8).min(crate::equalizer::ROWS - 1)
+                }
+                KeyCode::PageUp => {
+                    self.equalizer_selected = self.equalizer_selected.saturating_sub(8)
+                }
+                KeyCode::Left => self.change_equalizer(-1),
+                KeyCode::Right | KeyCode::Enter => self.change_equalizer(1),
+                KeyCode::Char(' ') => {
+                    self.equalizer_selected = 0;
+                    self.change_equalizer(1);
+                }
+                _ => (),
+            }
+            return;
+        }
+        if self.settings_open {
+            match code {
+                KeyCode::Esc | KeyCode::F(2) => self.settings_open = false,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.settings_selected =
+                        (self.settings_selected + SETTINGS_COUNT - 1) % SETTINGS_COUNT
+                }
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                    self.settings_selected = (self.settings_selected + 1) % SETTINGS_COUNT
+                }
+                KeyCode::Left => self.change_setting(-1),
+                KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => self.change_setting(1),
+                _ => (),
+            }
+            return;
+        }
         if self.help {
             if matches!(
                 code,
@@ -1018,6 +1120,8 @@ impl App {
             return;
         }
         match code {
+            KeyCode::F(2) => self.settings_open = true,
+            KeyCode::F(3) => self.equalizer_open = true,
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') | KeyCode::F(1) => self.help = true,
             KeyCode::Tab | KeyCode::BackTab => {
@@ -1060,6 +1164,7 @@ impl App {
             KeyCode::Char('r') => self.queue.repeat.cycle(),
             KeyCode::Char('s') => self.queue.shuffle = !self.queue.shuffle,
             KeyCode::Char('l') => self.like(),
+            KeyCode::Char('y') => self.share(),
             KeyCode::Char('e') => {
                 if let Some(t) = self.selected_track() {
                     self.queue.tracks.push(t);
@@ -1099,13 +1204,13 @@ impl App {
                 self.page.selected = 0;
             }
             KeyCode::F(5) => {
-                if !self.likes_ready {
-                    let b = self.backend.clone();
-                    let tx = self.tx.clone();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(Reply::LikedIds(b.liked_ids()));
-                    });
-                }
+                self.backend.clear_cache();
+                self.like_overrides.clear();
+                let b = self.backend.clone();
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(Reply::LikedIds(b.liked_ids()));
+                });
                 self.navigate(self.page.route.clone(), false);
             }
             KeyCode::Char(c @ '1'..='6') => self.open_nav(c as usize - '1' as usize),
@@ -1113,6 +1218,58 @@ impl App {
         }
     }
     pub fn mouse(&mut self, event: MouseEvent) {
+        if self.equalizer_open {
+            match event.kind {
+                MouseEventKind::ScrollDown => {
+                    self.equalizer_selected =
+                        (self.equalizer_selected + 1).min(crate::equalizer::ROWS - 1)
+                }
+                MouseEventKind::ScrollUp => {
+                    self.equalizer_selected = self.equalizer_selected.saturating_sub(1)
+                }
+                MouseEventKind::Down(button @ (MouseButton::Left | MouseButton::Right)) => {
+                    if let Some((_, Hit::EqSetting(index))) = self
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| r.contains((event.column, event.row).into()))
+                        .cloned()
+                    {
+                        self.equalizer_selected = index;
+                        self.change_equalizer(if button == MouseButton::Right { -1 } else { 1 });
+                    }
+                }
+                _ => (),
+            }
+            return;
+        }
+        if self.settings_open {
+            if matches!(
+                event.kind,
+                MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+            ) {
+                self.settings_selected = (self.settings_selected
+                    + if event.kind == MouseEventKind::ScrollDown {
+                        1
+                    } else {
+                        SETTINGS_COUNT - 1
+                    })
+                    % SETTINGS_COUNT;
+                return;
+            }
+            if event.kind == MouseEventKind::Down(MouseButton::Left)
+                && let Some((_, Hit::Setting(index))) = self
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains((event.column, event.row).into()))
+                    .cloned()
+            {
+                self.settings_selected = index;
+                self.change_setting(1);
+            }
+            return;
+        }
         if self.help {
             if matches!(event.kind, MouseEventKind::Down(_)) {
                 self.help = false;
@@ -1224,7 +1381,7 @@ impl App {
                 Hit::Volume => {
                     let v = event.column.saturating_sub(rect.x) as f64
                         / rect.width.saturating_sub(1).max(1) as f64
-                        * 100.0;
+                        * crate::audio::MAX_VOLUME;
                     self.action(|s| s.audio.set_volume(v));
                 }
                 Hit::Repeat => self.queue.repeat.cycle(),
@@ -1238,15 +1395,91 @@ impl App {
                     self.category = i;
                     self.page.selected = 0;
                 }
+                Hit::Settings => self.settings_open = true,
+                Hit::Equalizer => self.equalizer_open = true,
+                Hit::Setting(_) | Hit::EqSetting(_) => (),
             }
         }
     }
     pub fn save(&self) -> Result<()> {
         Preferences {
             volume: self.audio.volume,
+            equalizer: self.equalizer.clone(),
+            discord_rpc: self.discord_rpc,
             show_queue: self.show_queue,
+            theme: self.theme,
+            lightning: self.lightning,
+            show_cover: self.show_cover,
+            visual: self.visual,
         }
         .save()
+    }
+    fn change_equalizer(&mut self, delta: isize) {
+        let mut next = self.equalizer.clone();
+        match self.equalizer_selected {
+            0 => next.enabled = !next.enabled,
+            1 => next.select_preset(delta),
+            2 => {
+                next.preamp += delta as f64 * 0.5;
+                next.preset = None;
+            }
+            3 => next.auto_headroom = !next.auto_headroom,
+            4 => {
+                next = crate::equalizer::Equalizer {
+                    enabled: true,
+                    ..Default::default()
+                }
+            }
+            i if i < crate::equalizer::ROWS => {
+                next.gains[i - 5] += delta as f64 * 0.5;
+                next.preset = None;
+            }
+            _ => return,
+        }
+        next.sanitize();
+        match self.audio.set_equalizer(&next) {
+            Ok(()) => {
+                self.equalizer = next;
+                if let Err(e) = self.save() {
+                    self.message(format!("Не удалось сохранить эквалайзер: {e}"), true);
+                }
+            }
+            Err(e) => self.message(format!("Эквалайзер: {e}"), true),
+        }
+    }
+    fn change_setting(&mut self, delta: isize) {
+        let cycle = |value: u8, count: isize| (value as isize + delta).rem_euclid(count) as u8;
+        match self.settings_selected {
+            0 => self.theme = self.theme.cycle(delta),
+            1 => self.visual.accent = cycle(self.visual.accent, 6),
+            2 => self.visual.border = cycle(self.visual.border, 4),
+            3 => self.lightning = !self.lightning,
+            4 => self.visual.speed = cycle(self.visual.speed, 3),
+            5 => self.show_cover = !self.show_cover,
+            6 => self.visual.cover_size = cycle(self.visual.cover_size, 3),
+            7 => {
+                self.show_queue = !self.show_queue;
+                if !self.show_queue && self.focus == Focus::Queue {
+                    self.focus = Focus::Content;
+                }
+            }
+            8 => self.visual.sidebar_width = cycle(self.visual.sidebar_width, 3),
+            9 => self.visual.compact = !self.visual.compact,
+            10 => self.visual.album_column = !self.visual.album_column,
+            11 => self.visual.footer = !self.visual.footer,
+            12 => self.visual.high_contrast = !self.visual.high_contrast,
+            13 => self.visual.bold_selection = !self.visual.bold_selection,
+            14 => self.equalizer_open = true,
+            15 => {
+                self.discord_rpc = !self.discord_rpc;
+                self.discord
+                    .publish(self.discord_rpc, self.queue.current(), &self.audio);
+            }
+            _ => return,
+        }
+        if let Err(error) = self.save() {
+            self.message(format!("Не удалось сохранить настройки: {error}"), true);
+        }
     }
 }
 
@@ -1273,11 +1506,43 @@ pub fn run(app: &mut App) -> Result<()> {
         EnableBracketedPaste
     )?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    app.covers.init_terminal();
     terminal.clear()?;
+    let mut previous_layout = None;
     while !app.quit {
         app.pump();
-        terminal.draw(|f| crate::ui::draw(f, app))?;
-        if event::poll(Duration::from_millis(60))? {
+        let layout = (
+            terminal.size()?,
+            app.settings_open,
+            app.equalizer_open,
+            app.help,
+            app.input.is_some(),
+            app.show_cover,
+            app.show_queue,
+            app.visual,
+            app.theme,
+            app.queue.current().map(|track| track.id.clone()),
+        );
+        if previous_layout.as_ref() != Some(&layout) {
+            // Native terminal images live outside the text buffer. Explicitly
+            // clear them when moving panels, hiding artwork or opening overlays.
+            terminal.clear()?;
+            previous_layout = Some(layout);
+        }
+        execute!(io::stdout(), crossterm::terminal::BeginSynchronizedUpdate)?;
+        let drawn = terminal.draw(|f| crate::ui::draw(f, app));
+        execute!(io::stdout(), crossterm::terminal::EndSynchronizedUpdate)?;
+        drawn?;
+        let interval = if app.lightning {
+            match app.visual.speed {
+                0 => 140,
+                2 => 50,
+                _ => 80,
+            }
+        } else {
+            160
+        };
+        if event::poll(Duration::from_millis(interval))? {
             match event::read()? {
                 Event::Key(k) => app.key(k),
                 Event::Mouse(m) => app.mouse(m),
@@ -1312,6 +1577,25 @@ mod tests {
     }
     fn key(a: &mut App, c: KeyCode) {
         a.key(KeyEvent::new(c, KeyModifiers::NONE));
+    }
+    #[test]
+    fn settings_capture_keys_and_preserve_search_text() {
+        let mut a = app();
+        a.show_queue = true;
+        key(&mut a, KeyCode::F(2));
+        assert!(a.settings_open);
+        key(&mut a, KeyCode::Char('й'));
+        assert!(!a.quit);
+        key(&mut a, KeyCode::Down);
+        assert_eq!(a.settings_selected, 1);
+        key(&mut a, KeyCode::Up);
+        assert_eq!(a.settings_selected, 0);
+        key(&mut a, KeyCode::Esc);
+        assert!(!a.settings_open);
+        a.open_input(true);
+        key(&mut a, KeyCode::F(2));
+        assert!(!a.settings_open);
+        assert!(a.input.is_some());
     }
     #[test]
     fn russian_shortcuts_match_english_command_keys() {
@@ -1628,7 +1912,7 @@ mod tests {
         assert!(a.audio.paused);
     }
     #[test]
-    fn volume_slider_reaches_one_hundred_and_supports_drag() {
+    fn volume_slider_reaches_two_hundred_and_supports_drag() {
         let mut a = app();
         a.hits = vec![(Rect::new(10, 10, 10, 1), Hit::Volume)];
         a.mouse(MouseEvent {
@@ -1637,7 +1921,7 @@ mod tests {
             row: 10,
             modifiers: KeyModifiers::NONE,
         });
-        assert_eq!(a.audio.volume, 100.0);
+        assert_eq!(a.audio.volume, 200.0);
     }
     #[test]
     fn stale_like_snapshot_preserves_acknowledged_mutation() {

@@ -7,6 +7,8 @@ use std::{
     time::Instant,
 };
 
+pub const MAX_VOLUME: f64 = 200.0;
+
 type Create = unsafe extern "C" fn() -> *mut c_void;
 type Initialize = unsafe extern "C" fn(*mut c_void) -> c_int;
 type OptionString = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
@@ -22,6 +24,7 @@ struct MpvEvent {
     reply_userdata: u64,
     data: *mut c_void,
 }
+
 #[repr(C)]
 struct EndFile {
     reason: c_int,
@@ -93,6 +96,7 @@ impl Mpv {
                 ("terminal", "no"),
                 ("audio-display", "no"),
                 ("idle", "yes"),
+                ("volume-max", "200"),
             ] {
                 option(
                     handle,
@@ -228,9 +232,20 @@ impl Audio {
         Ok(())
     }
     pub fn set_volume(&mut self, volume: f64) -> Result<()> {
-        self.volume = volume.clamp(0.0, 100.0);
+        let volume = if volume.is_finite() {
+            volume.clamp(0.0, MAX_VOLUME)
+        } else {
+            70.0
+        };
         if let Some(m) = &self.mpv {
-            m.set_number("volume", self.volume)?;
+            m.set_number("volume", volume)?;
+        }
+        self.volume = volume;
+        Ok(())
+    }
+    pub fn set_equalizer(&mut self, eq: &crate::equalizer::Equalizer) -> Result<()> {
+        if let Some(m) = &self.mpv {
+            m.command(&["set", "af", &eq.filter()])?;
         }
         Ok(())
     }
@@ -268,5 +283,59 @@ impl Audio {
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn volume_boost_is_bounded_and_invalid_numbers_are_rejected() {
+        let mut audio = Audio::new(true, 150.).unwrap();
+        assert_eq!(audio.volume, 150.);
+        audio.set_volume(999.).unwrap();
+        assert_eq!(audio.volume, MAX_VOLUME);
+        audio.set_volume(-5.).unwrap();
+        assert_eq!(audio.volume, 0.);
+        audio.set_volume(f64::NAN).unwrap();
+        assert!(audio.volume.is_finite());
+    }
+    #[test]
+    #[ignore = "requires installed libmpv; plays a short silent WAV"]
+    fn real_mpv_accepts_boost_and_all_equalizer_presets() {
+        let mut audio = Audio::new(false, 200.).unwrap();
+        assert_eq!(audio.mpv.as_ref().unwrap().number("volume"), Some(200.));
+        let path = std::env::temp_dir().join(format!("ymtui-eq-test-{}.wav", std::process::id()));
+        let data_size = 48000_u32;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + data_size).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16_u32.to_le_bytes());
+        wav.extend(1_u16.to_le_bytes());
+        wav.extend(1_u16.to_le_bytes());
+        wav.extend(48000_u32.to_le_bytes());
+        wav.extend(96000_u32.to_le_bytes());
+        wav.extend(2_u16.to_le_bytes());
+        wav.extend(16_u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(data_size.to_le_bytes());
+        wav.resize(wav.len() + data_size as usize, 0);
+        std::fs::write(&path, wav).unwrap();
+        let mut eq = crate::equalizer::Equalizer::default();
+        for _ in 0..crate::equalizer::PRESETS.len() {
+            eq.select_preset(1);
+            audio.set_equalizer(&eq).unwrap();
+            audio.play(path.to_str().unwrap(), 0.5).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            audio.tick().unwrap();
+            assert!(audio.playing, "preset {} failed", eq.preset_label());
+        }
+        audio
+            .set_equalizer(&crate::equalizer::Equalizer::default())
+            .unwrap();
+        audio.stop().unwrap();
+        drop(audio);
+        std::fs::remove_file(path).unwrap();
     }
 }
