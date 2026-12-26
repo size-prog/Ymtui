@@ -1,27 +1,47 @@
 [package]
 name = "ymtui"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
-description = "Yandex Music terminal client inspired by spotatui"
+description = "Yandex Music terminal client"
 license = "MIT"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 directories = "6"
 discord-rich-presence = "1.1"
-libloading = "0.8"
+hmac = "0.12"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["client-proxy", "client-proxy-system", "tokio"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+librespot-core = { version = "=0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-metadata = { version = "=0.8.0", default-features = false }
+librespot-playback = { version = "=0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-protocol = "=0.8.0"
 md5 = "0.7"
+oauth2 = { version = "5", default-features = false, features = ["reqwest-blocking", "rustls-tls"] }
+open = "5"
+protobuf = "3.7"
 rand = "0.9"
-ratatui = "0.29"
+ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 ratatui-image = { version = "8", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 roxmltree = "0.20"
+rodio = { version = "0.22", default-features = false, features = ["playback"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 souvlaki = { version = "0.8", default-features = false, features = ["use_zbus"] }
+stream-download = { version = "0.24.6", default-features = false, features = ["reqwest-rustls", "temp-storage"] }
+subtle = "2.6"
+symphonia = { version = "0.6.1", default-features = false, features = ["flac", "id3v2", "isomp4", "mp3"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net"] }
+tokio-util = "0.7"
 unicode-normalization = "0.1"
 unicode-width = "0.2"
 

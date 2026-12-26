@@ -1,0 +1,3 @@
+[target.'cfg(all(windows, target_env = "msvc"))']
+# The Windows ZIP must also run on machines without the VC++ Redistributable.
+rustflags = ["-C", "target-feature=+crt-static"]

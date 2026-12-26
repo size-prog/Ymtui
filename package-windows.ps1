@@ -1,9 +1,5 @@
 [CmdletBinding()]
-param(
-    [string]$MpvDirectory,
-    [string]$MpvSourceUrl = 'https://github.com/shinchiro/mpv-winbuild-cmake',
-    [switch]$SkipBuild
-)
+param([switch]$SkipBuild)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (-not $SkipBuild) {
@@ -13,19 +9,6 @@ if (-not $SkipBuild) {
         if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
     } finally { Pop-Location }
 }
-if (-not $MpvDirectory) {
-    foreach ($candidate in @($env:YMTUI_MPV_PATH, 'C:\Program Files\mpv', 'C:\Program Files (x86)\mpv')) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Container) -and (Get-ChildItem -LiteralPath $candidate -Filter '*mpv*.dll')) {
-            $MpvDirectory = $candidate
-            break
-        }
-    }
-}
-if (-not $MpvDirectory) { throw 'Supply -MpvDirectory with libmpv DLLs and their license files.' }
-$dlls = @(Get-ChildItem -LiteralPath $MpvDirectory -Filter '*.dll' -File)
-if (-not ($dlls | Where-Object Name -in @('libmpv-2.dll', 'mpv-2.dll', 'mpv-1.dll'))) { throw 'libmpv DLL not found.' }
-$licenses = @(Get-ChildItem -LiteralPath $MpvDirectory -Filter '*LICENSE*' -File)
-if ($licenses.Count -eq 0) { throw 'Include the libmpv license files in -MpvDirectory.' }
 $dist = Join-Path $PSScriptRoot 'dist'
 $stage = Join-Path $dist ('stage-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
@@ -34,22 +17,14 @@ try {
     foreach ($name in @('install.ps1', 'install.cmd', 'uninstall.ps1', 'LICENSE', 'README.md')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $stage
     }
-    foreach ($file in $dlls) { Copy-Item -LiteralPath $file.FullName -Destination $stage }
-    foreach ($file in $licenses) { Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $stage ('LICENSE-mpv-' + $file.Name)) }
-    Set-Content -LiteralPath (Join-Path $stage 'THIRD-PARTY.txt') -Encoding UTF8 -Value @"
-ymtui uses libmpv and its bundled dependencies. See LICENSE-mpv-*.
-mpv source: https://github.com/mpv-player/mpv
-Build scripts and dependency sources: $MpvSourceUrl
-Distributors must retain notices and provide corresponding source as required by those licenses.
-"@
-    $audioCheck = & (Join-Path $stage 'ymtui.exe') --check-audio
-    if ($LASTEXITCODE -ne 0) { throw "Packaged audio check failed: $audioCheck" }
+    $version = & (Join-Path $stage 'ymtui.exe') --version
+    if ($LASTEXITCODE -ne 0 -or $version -notmatch '^ymtui \d+\.\d+\.\d+') { throw 'Packaged executable failed.' }
     $archive = Join-Path $dist 'ymtui-windows-x64.zip'
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archive -Force
     $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
     Set-Content -LiteralPath "$archive.sha256" -Encoding ASCII -Value "$hash  ymtui-windows-x64.zip"
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-online.ps1') -Destination $dist -Force
-    Write-Host "Ready: $archive (includes libmpv; no Rust installation needed)."
+    Write-Host "Ready: $archive"
 } finally {
     $stagePath = [IO.Path]::GetFullPath($stage)
     $distRoot = [IO.Path]::GetFullPath($dist).TrimEnd('\') + '\'

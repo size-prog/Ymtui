@@ -8,6 +8,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -18,4 +20,7 @@ jobs:
       - run: cargo build --locked --release
       - if: runner.os == 'Windows'
         shell: powershell
-        run: .\tests\install-smoke.ps1
+        run: |
+          .\tests\install-smoke.ps1
+          .\package-windows.ps1 -SkipBuild
+          .\tests\package-smoke.ps1

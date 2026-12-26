@@ -42,6 +42,7 @@ impl Covers {
         std::thread::spawn(move || {
             let client = reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(8))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .ok();
             while let Ok(url) = rx.recv() {
@@ -96,14 +97,8 @@ impl Covers {
             }
             self.cache.insert(url, pixels);
         }
-        if let Some(url) = url.filter(|url| !url.is_empty())
-            && self.pending.is_none()
-            && !self.cache.contains_key(url)
-            && self.requests.try_send(url.to_string()).is_ok()
-        {
-            self.pending = Some(url.to_string());
-        }
         let url = url.unwrap_or("");
+        self.request(url);
         if url != self.rendered_url {
             self.protocol.empty_protocol();
             if url.is_empty() {
@@ -116,6 +111,18 @@ impl Covers {
                 self.rendered_url = url.to_string();
             }
         }
+    }
+    // Queue artwork independently from terminal rendering. A missing cache
+    // entry is pending; a cached None means decoding/downloading failed.
+    pub fn request(&mut self, url: &str) -> Option<&Option<Cover>> {
+        if !url.is_empty()
+            && self.pending.is_none()
+            && !self.cache.contains_key(url)
+            && self.requests.try_send(url.to_string()).is_ok()
+        {
+            self.pending = Some(url.to_string());
+        }
+        self.cache.get(url)
     }
     pub fn get(&self, url: &str) -> Option<&Cover> {
         self.cache.get(url).and_then(Option::as_ref)

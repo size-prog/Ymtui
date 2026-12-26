@@ -109,7 +109,7 @@ impl Media {
         self.controls
             .set_playback(if !audio.playing {
                 MediaPlayback::Stopped
-            } else if audio.paused {
+            } else if audio.paused || audio.buffering() {
                 MediaPlayback::Paused { progress }
             } else {
                 MediaPlayback::Playing { progress }

@@ -1,6 +1,10 @@
-use anyhow::{Context, Result, bail};
+use crate::{accounts, model::Mode};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 pub fn dir() -> PathBuf {
     if cfg!(windows)
@@ -16,38 +20,24 @@ pub fn dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".ymtui"))
 }
 pub fn token() -> Option<String> {
-    std::env::var("YM_TOKEN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    environment_token()
         .or_else(|| fs::read_to_string(dir().join("token")).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
-pub fn save_token(token: &str) -> Result<()> {
-    if token.trim().is_empty() || token.contains(['\n', '\r']) {
-        bail!("Некорректный токен");
-    }
-    fs::create_dir_all(dir())?;
-    let path = dir().join("token");
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    use std::io::Write;
-    opts.open(path)
-        .context("Не удалось сохранить токен")?
-        .write_all(token.trim().as_bytes())?;
-    Ok(())
+pub fn environment_token() -> Option<String> {
+    std::env::var("YM_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+pub fn login_yandex(root: &Path, authorize: impl FnOnce() -> Result<String>) -> Result<()> {
+    let expected = accounts::current_for_login(root, Mode::Yandex)?;
+    let token = authorize()?;
+    accounts::login_if_current(root, &accounts::Session::Yandex(token), expected.as_ref())
+        .context("Не удалось сохранить токен")
 }
 pub fn logout() -> Result<()> {
-    let p = dir().join("token");
-    if p.exists() {
-        fs::remove_file(p)?;
-    }
-    Ok(())
+    crate::accounts::logout(&dir(), crate::model::Mode::Yandex)
 }
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,6 +95,7 @@ impl Theme {
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub mode: crate::model::Mode,
     pub volume: f64,
     pub equalizer: crate::equalizer::Equalizer,
     pub discord_rpc: bool,
@@ -117,6 +108,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            mode: crate::model::Mode::Yandex,
             volume: 70.0,
             equalizer: crate::equalizer::Equalizer::default(),
             discord_rpc: false,
@@ -148,6 +140,24 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cli_login_does_not_overwrite_a_session_changed_while_waiting() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let token = root.join("token");
+        fs::write(&token, [0xff])?;
+        login_yandex(root, || Ok("fixture-initial".into()))?;
+        let stale = login_yandex(root, || {
+            // A second window can sign in while the first waits for a code.
+            login_yandex(root, || Ok("fixture-second".into()))?;
+            Ok("fixture-stale".into())
+        });
+        assert!(stale.is_err());
+        assert_eq!(fs::read_to_string(&token)?, "fixture-second");
+        assert!(login_yandex(root, || Ok(String::new())).is_err());
+        assert_eq!(fs::read_to_string(&token)?, "fixture-second");
+        Ok(())
+    }
     #[test]
     fn old_settings_keep_volume_and_receive_new_defaults() {
         let prefs: Preferences =

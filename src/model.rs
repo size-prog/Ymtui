@@ -1,6 +1,37 @@
 use serde::{Deserialize, Serialize};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Yandex,
+    Spotify,
+    VkMusic,
+    SoundCloud,
+    Mixed,
+}
+
+impl Mode {
+    pub const ALL: [Self; 5] = [
+        Self::Yandex,
+        Self::Spotify,
+        Self::VkMusic,
+        Self::SoundCloud,
+        Self::Mixed,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Yandex => "Яндекс Музыка",
+            Self::Spotify => "Spotify",
+            Self::VkMusic => "VK Music",
+            Self::SoundCloud => "SoundCloud",
+            Self::Mixed => "Смешанный",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Artist {
     pub id: String,
@@ -16,6 +47,8 @@ pub struct Album {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
+    #[serde(default)]
+    pub source: Mode,
     pub id: String,
     pub title: String,
     pub artists: Vec<Artist>,
@@ -32,6 +65,12 @@ impl Track {
             .join(", ")
     }
     pub fn share_url(&self) -> String {
+        match self.source {
+            Mode::Spotify => return format!("https://open.spotify.com/track/{}", self.id),
+            Mode::VkMusic => return format!("https://vk.com/audio{}", self.id),
+            Mode::SoundCloud => return format!("https://soundcloud.com/{}", self.id),
+            _ => {}
+        }
         if self.album.id.is_empty() {
             format!("https://music.yandex.ru/track/{}", self.id)
         } else {
@@ -43,6 +82,10 @@ impl Track {
     }
     pub fn duration(&self) -> f64 {
         self.duration_ms as f64 / 1000.0
+    }
+
+    pub fn same_track(&self, other: &Self) -> bool {
+        self.source == other.source && self.id == other.id
     }
 }
 
@@ -60,12 +103,16 @@ impl Station {
             category: "Все".into(),
         }
     }
-    pub fn matches(&self, category: &str, query: &str) -> bool {
+    pub fn matches(&self, category: &str, normalized_query: &str) -> bool {
+        if category != "Все" && category != self.category {
+            return false;
+        }
+        let mut terms = normalized_query.split_whitespace().peekable();
+        if terms.peek().is_none() {
+            return true;
+        }
         let haystack = normalized(&format!("{} {} {}", self.title, self.category, self.id));
-        (category == "Все" || category == self.category)
-            && normalized(query)
-                .split_whitespace()
-                .all(|q| haystack.contains(q))
+        terms.all(|term| haystack.contains(term))
     }
 }
 pub fn normalized(s: &str) -> String {
@@ -82,6 +129,7 @@ pub fn time(seconds: f64) -> String {
 
 #[derive(Clone, Debug)]
 pub struct Playlist {
+    pub source: Mode,
     pub uid: String,
     pub kind: String,
     pub title: String,
@@ -92,26 +140,36 @@ pub struct Playlist {
 pub enum Item {
     Track(Track),
     Artist(Artist),
+    ArtistTracks(Artist),
     Album(Album),
     Playlist(Playlist),
+    MixedPlaylist {
+        id: String,
+        title: String,
+        count: usize,
+    },
     Station(Station),
 }
 impl Item {
-    pub fn title(&self) -> String {
+    pub fn title(&self) -> &str {
         match self {
-            Self::Track(t) => t.title.clone(),
-            Self::Artist(a) => a.name.clone(),
-            Self::Album(a) => a.title.clone(),
-            Self::Playlist(p) => p.title.clone(),
-            Self::Station(s) => s.title.clone(),
+            Self::Track(t) => &t.title,
+            Self::Artist(a) => &a.name,
+            Self::ArtistTracks(_) => "Все треки",
+            Self::Album(a) => &a.title,
+            Self::Playlist(p) => &p.title,
+            Self::MixedPlaylist { title, .. } => title,
+            Self::Station(s) => &s.title,
         }
     }
     pub fn subtitle(&self) -> String {
         match self {
             Self::Track(t) => t.artist(),
             Self::Artist(_) => "Исполнитель →".into(),
+            Self::ArtistTracks(a) => format!("Все треки · {}", a.name),
             Self::Album(a) => format!("Альбом · {} →", a.year),
             Self::Playlist(p) => format!("{} треков →", p.count),
+            Self::MixedPlaylist { count, .. } => format!("{count} треков →"),
             Self::Station(s) => format!("{} · радио", s.category),
         }
     }
@@ -125,8 +183,12 @@ pub enum Route {
     Playlists,
     Search(String),
     Artist(String),
+    ArtistTracks(String),
     Album(String),
     Playlist(String, String),
+    SpotifyPlaylist(String),
+    MixedLibrary,
+    MixedPlaylist(String),
     Queue,
 }
 #[derive(Clone, Debug)]
@@ -340,7 +402,7 @@ mod tests {
             title: "Весёлое".into(),
             category: "Настроения".into(),
         };
-        assert!(s.matches("Все", "ВЕСЕЛОЕ настроения"));
+        assert!(s.matches("Все", &normalized("ВЕСЕЛОЕ настроения")));
         assert!(!s.matches("Жанры", ""));
     }
 }

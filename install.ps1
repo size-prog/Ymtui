@@ -38,19 +38,31 @@ if (-not [StringComparer]::OrdinalIgnoreCase.Equals($sourceExe, $targetExe)) {
 Copy-Item -LiteralPath (Join-Path $sourceRoot 'uninstall.ps1') -Destination (Join-Path $destination 'uninstall.ps1') -Force
 $ownedFiles = @('ymtui.exe', 'uninstall.ps1')
 if ($bundled) {
-    foreach ($file in Get-ChildItem -LiteralPath $sourceRoot -File | Where-Object { $_.Extension -eq '.dll' -or $_.Name -like 'LICENSE*' -or $_.Name -eq 'THIRD-PARTY.txt' }) {
+    foreach ($file in Get-ChildItem -LiteralPath $sourceRoot -File | Where-Object { $_.Name -eq 'LICENSE' }) {
         if (-not [StringComparer]::OrdinalIgnoreCase.Equals($sourceRoot.TrimEnd('\'), $destination.TrimEnd('\'))) {
             Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $destination $file.Name) -Force
         }
         $ownedFiles += $file.Name
     }
 }
-# Keep ownership of dependencies when updating a bundled install from sources.
+# Remove obsolete dependencies only when the previous installer marked them as owned.
 $oldMarker = Join-Path $destination 'install.json'
 if (Test-Path -LiteralPath $oldMarker) {
     $old = Get-Content -LiteralPath $oldMarker -Raw | ConvertFrom-Json
-    if ($old.app -eq 'ymtui-rust' -and $old.PSObject.Properties['files']) {
-        $ownedFiles += @($old.files)
+    if ($old.app -eq 'ymtui-rust' -and $old.PSObject.Properties['directory'] -and
+        [StringComparer]::OrdinalIgnoreCase.Equals($old.directory, $destination) -and $old.PSObject.Properties['files']) {
+        $legacyAudio = @($old.files | Where-Object { $_ -in @('libmpv-2.dll', 'mpv-2.dll', 'mpv-1.dll') }).Count -gt 0
+        foreach ($name in $old.files) {
+            if ($name -isnot [string] -or $name -notmatch '^[^\\/:]+$' -or $name -in @('.', '..')) { continue }
+            if ($legacyAudio -and ($name -like '*.dll' -or $name -like 'LICENSE-mpv-*' -or $name -eq 'THIRD-PARTY.txt')) {
+                $legacyFile = Join-Path $destination $name
+                if (Test-Path -LiteralPath $legacyFile -PathType Leaf) {
+                    Remove-Item -LiteralPath $legacyFile -Force
+                }
+            } else {
+                $ownedFiles += $name
+            }
+        }
     }
 }
 $marker = @{ app = 'ymtui-rust'; version = [string]$version; directory = $destination; files = @($ownedFiles | Select-Object -Unique) } | ConvertTo-Json

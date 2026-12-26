@@ -1,22 +1,30 @@
 //! Direct HTTP adapter. No Python runtime or SDK is used.
-use crate::model::*;
+use crate::{lyrics::Lyrics, model::*};
 use anyhow::{Context, Result, anyhow, bail};
+use base64::{Engine, engine::general_purpose};
+use hmac::{Hmac, Mac};
 use reqwest::{
-    blocking::{Client, RequestBuilder},
+    blocking::{Client, RequestBuilder, Response},
     header,
 };
 use serde_json::{Value, json};
+use sha2::Sha256;
 use std::{
     collections::{HashMap, HashSet},
+    io::Read,
     sync::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub struct Backend {
     http: Client,
+    direct_http: Client,
+    direct_since: Mutex<Option<Instant>>,
+    stream_info_http: Client,
+    stream_info_direct_http: Client,
     uid: Mutex<Option<String>>,
     demo: bool,
     liked: Mutex<HashSet<String>>,
@@ -32,6 +40,49 @@ pub struct Wave {
     pub tracks: Vec<Track>,
     pub session: String,
     pub batch: String,
+}
+
+#[derive(Clone)]
+pub struct AudioStream {
+    pub urls: Vec<String>,
+    pub format: &'static str,
+}
+
+fn sign(key: &[u8], message: &str, encoding: &general_purpose::GeneralPurpose) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(message.as_bytes());
+    encoding.encode(mac.finalize().into_bytes())
+}
+
+fn file_info_stream(info: &Value) -> Option<AudioStream> {
+    let info = &info["downloadInfo"];
+    if info["transport"] != "raw" || info["quality"] == "preview" {
+        return None;
+    }
+    let format = match info["codec"].as_str()? {
+        "flac" | "flac-mp4" => "FLAC",
+        "mp3" => "MP3",
+        _ => return None,
+    };
+    let mut seen = HashSet::new();
+    let urls: Vec<_> = info["url"]
+        .as_str()
+        .into_iter()
+        .chain(list(&info["urls"]).iter().filter_map(Value::as_str))
+        .filter_map(https_url)
+        .filter(|url| seen.insert(url.clone()))
+        .map(String::from)
+        .collect();
+    if urls.is_empty() {
+        return None;
+    }
+    Some(AudioStream { urls, format })
+}
+
+fn https_url(value: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(value).ok()?;
+    (url.scheme() == "https" && url.username().is_empty() && url.password().is_none())
+        .then_some(url)
 }
 fn string(v: &Value) -> String {
     match v {
@@ -63,6 +114,7 @@ pub fn track(v: &Value) -> Track {
         .or(a["coverUri"].as_str())
         .unwrap_or("");
     Track {
+        source: crate::model::Mode::Yandex,
         id: string(&v["id"]),
         title: v["title"].as_str().unwrap_or("Без названия").into(),
         artists: list(&v["artists"]).iter().map(artist).collect(),
@@ -88,6 +140,20 @@ fn track_items(v: &Value) -> Vec<Item> {
         .map(|v| Item::Track(track(v)))
         .collect()
 }
+fn yandex_request_error(error: reqwest::Error) -> anyhow::Error {
+    let message = if error.is_timeout() {
+        "Яндекс Музыка не ответила вовремя. F5 — повторить"
+    } else if error.is_connect() {
+        "Не удалось подключиться к Яндекс Музыке. Проверьте сеть и прокси. F5 — повторить"
+    } else if error.is_decode() {
+        "Не удалось прочитать ответ API Яндекс Музыки"
+    } else if error.is_builder() {
+        "Не удалось создать запрос к Яндекс Музыке"
+    } else {
+        "Сбой при обмене данными с Яндекс Музыкой. F5 — повторить"
+    };
+    anyhow::Error::new(error.without_url()).context(message)
+}
 impl Backend {
     pub fn new(token: Option<&str>, demo: bool) -> Result<Self> {
         let mut headers = header::HeaderMap::new();
@@ -97,14 +163,25 @@ impl Backend {
             h.set_sensitive(true);
             headers.insert(header::AUTHORIZATION, h);
         }
-        let http = Client::builder()
-            .default_headers(headers)
-            .user_agent("ymtui/1.0")
-            .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(8))
-            .build()?;
+        let api_client = || {
+            Client::builder()
+                .default_headers(headers.clone())
+                .user_agent("ymtui/1.0")
+                .timeout(Duration::from_secs(20))
+                .connect_timeout(Duration::from_secs(8))
+        };
+        let stream_info_client = || {
+            Client::builder()
+                .https_only(true)
+                .timeout(Duration::from_secs(5))
+                .connect_timeout(Duration::from_secs(4))
+        };
         Ok(Self {
-            http,
+            http: api_client().build()?,
+            direct_http: api_client().no_proxy().build()?,
+            direct_since: Mutex::new(None),
+            stream_info_http: stream_info_client().build()?,
+            stream_info_direct_http: stream_info_client().no_proxy().build()?,
             uid: Mutex::new(None),
             demo,
             liked: Mutex::new(["1".into(), "3".into()].into()),
@@ -119,20 +196,58 @@ impl Backend {
     fn url(path: &str) -> String {
         format!("https://api.music.yandex.net{path}")
     }
-    fn response(&self, request: RequestBuilder) -> Result<Value> {
-        let response = request
-            .send()
-            .map_err(|_| anyhow!("Нет соединения с Яндекс Музыкой. F5 — повторить"))?;
+    fn prefers_direct(&self) -> bool {
+        self.direct_since
+            .lock()
+            .unwrap()
+            .is_some_and(|since| since.elapsed() < Duration::from_secs(30))
+    }
+    fn api_http(&self) -> &Client {
+        if self.prefers_direct() {
+            &self.direct_http
+        } else {
+            &self.http
+        }
+    }
+    fn read_response(&self, request: RequestBuilder) -> Result<Value> {
+        Self::response(Ok(self.send_read(request)?))
+    }
+    fn send_read(&self, request: RequestBuilder) -> Result<Response> {
+        let request = request.build().map_err(yandex_request_error)?;
+        let retry = request.try_clone();
+        let direct = self.prefers_direct();
+        let (first, fallback) = if direct {
+            (&self.direct_http, &self.http)
+        } else {
+            (&self.http, &self.direct_http)
+        };
+        let response = match (first.execute(request), retry) {
+            (Err(error), Some(request)) if error.is_connect() => {
+                let response = fallback.execute(request);
+                if response.is_ok() {
+                    // A page may need several requests. Give the failed route time to recover.
+                    *self.direct_since.lock().unwrap() = (!direct).then(Instant::now);
+                }
+                response
+            }
+            (result, _) => result,
+        };
+        response.map_err(yandex_request_error)
+    }
+    fn response(response: reqwest::Result<Response>) -> Result<Value> {
+        let response = response.map_err(yandex_request_error)?;
         let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(crate::accounts::LoginRequired(Mode::Yandex).into());
+        }
         if !status.is_success() {
             bail!(match status.as_u16() {
-                401 => "Сессия истекла. Выполните ymtui --login".into(),
                 403 => "Доступ запрещён: проверьте подписку и регион".into(),
                 429 => "Слишком много запросов. Повторите позже".into(),
                 _ => format!("Ошибка API: HTTP {status}"),
             });
         }
-        let v: Value = response.json().context("Не удалось прочитать ответ API")?;
+        let v: Value = response.json().map_err(yandex_request_error)?;
         if !v["error"].is_null() {
             bail!("Яндекс Музыка отклонила запрос");
         }
@@ -147,7 +262,7 @@ impl Backend {
                 return Ok(value.clone());
             }
             let generation = self.cache_generation.load(Ordering::Relaxed);
-            let value = self.response(self.http.get(Self::url(path)))?;
+            let value = self.read_response(self.http.get(Self::url(path)))?;
             let mut cached = self.likes_response.lock().unwrap();
             if generation == self.cache_generation.load(Ordering::Relaxed) {
                 *cached = Some((Instant::now(), value.clone()));
@@ -159,7 +274,7 @@ impl Backend {
         {
             return Ok(value.clone());
         }
-        let value = self.response(self.http.get(Self::url(path)))?;
+        let value = self.read_response(self.http.get(Self::url(path)))?;
         let mut cache = self.responses.lock().unwrap();
         if cache.len() >= 48 {
             cache.clear();
@@ -174,7 +289,7 @@ impl Backend {
         self.tracks.lock().unwrap().clear();
     }
     fn post(&self, path: &str, value: Value) -> Result<Value> {
-        let result = self.response(self.http.post(Self::url(path)).json(&value));
+        let result = Self::response(self.api_http().post(Self::url(path)).json(&value).send());
         if path.contains("/likes/") {
             self.clear_cache();
         }
@@ -193,6 +308,18 @@ impl Backend {
         *guard = Some(uid.clone());
         Ok(uid)
     }
+    pub fn resolve_track(&self, id: &str) -> Result<Track> {
+        if self.demo {
+            return demo_tracks()
+                .into_iter()
+                .find(|track| track.id == id)
+                .context("Трек не найден");
+        }
+        match self.resolve(vec![id.into()])?.pop() {
+            Some(Item::Track(track)) => Ok(track),
+            _ => bail!("Трек Яндекс Музыки не найден"),
+        }
+    }
     fn resolve(&self, ids: Vec<String>) -> Result<Vec<Item>> {
         let _fetch = self.tracks_fetch.lock().unwrap();
         let generation = self.cache_generation.load(Ordering::Relaxed);
@@ -208,7 +335,7 @@ impl Backend {
             .cloned()
             .collect();
         for chunk in missing.chunks(100) {
-            let v = self.response(
+            let v = self.read_response(
                 self.http
                     .post(Self::url("/tracks"))
                     .form(&[("track-ids", chunk.join(","))]),
@@ -283,6 +410,7 @@ impl Backend {
                     .iter()
                     .map(|v| {
                         Item::Playlist(Playlist {
+                            source: crate::model::Mode::Yandex,
                             uid: string(&v["owner"]["uid"]),
                             kind: string(&v["kind"]),
                             title: string(&v["title"]),
@@ -295,7 +423,7 @@ impl Backend {
                 page.title = format!("Поиск: {q}");
                 page.description =
                     "Треки, исполнители и альбомы · Enter — открыть · a — исполнитель трека".into();
-                let v = self.response(self.http.get(Self::url("/search")).query(&[
+                let v = self.read_response(self.http.get(Self::url("/search")).query(&[
                     ("text", q.as_str()),
                     ("type", "all"),
                     ("page", "0"),
@@ -340,6 +468,22 @@ impl Backend {
                         .iter()
                         .map(|v| Item::Artist(artist(v))),
                 );
+                page.items.insert(
+                    0,
+                    Item::ArtistTracks(Artist {
+                        id,
+                        name: page.title.clone(),
+                    }),
+                );
+            }
+            Route::ArtistTracks(id) => {
+                let v = self.get(&format!("/artists/{id}/brief-info"))?;
+                page.title = format!("Все треки · {}", string(&v["artist"]["name"]));
+                page.items = self.artist_tracks(&id)?;
+                page.description = format!(
+                    "{} треков · Enter — слушать · Esc — к артисту",
+                    page.items.len()
+                );
             }
             Route::Album(id) => {
                 let v = self.get(&format!("/albums/{id}/with-tracks"))?;
@@ -366,11 +510,45 @@ impl Backend {
                         .collect(),
                 )?;
             }
+            Route::MixedLibrary | Route::MixedPlaylist(_) | Route::SpotifyPlaylist(_) => {
+                unreachable!("non-Yandex library route")
+            }
             Route::Queue => {
                 page.title = "Очередь воспроизведения".into();
             }
         }
         Ok(page)
+    }
+    fn artist_tracks(&self, id: &str) -> Result<Vec<Item>> {
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        let mut page = 0u64;
+        loop {
+            let v = self.get(&format!("/artists/{id}/tracks?page={page}&page-size=100"))?;
+            let tracks = track_items(&v["tracks"]);
+            if tracks.is_empty() {
+                break;
+            }
+            let before = items.len();
+            items.extend(
+                tracks
+                    .into_iter()
+                    .filter(|item| matches!(item, Item::Track(t) if seen.insert(t.id.clone()))),
+            );
+            if items.len() == before {
+                bail!("Не удалось загрузить все треки: сервер повторил страницу");
+            }
+            let pager = &v["pager"];
+            page += 1;
+            if let (Some(total), Some(per_page)) =
+                (pager["total"].as_u64(), pager["perPage"].as_u64())
+                && per_page > 0
+                && page.saturating_mul(per_page) >= total
+            {
+                break;
+            }
+        }
+        Ok(items)
     }
     fn stations(&self) -> Result<Vec<Station>> {
         let v = self.get("/rotor/stations/list?language=ru")?;
@@ -482,14 +660,15 @@ impl Backend {
             return Ok(());
         }
         let _fetch = self.likes_fetch.lock().unwrap();
-        self.response(
-            self.http
+        Self::response(
+            self.api_http()
                 .post(Self::url(&format!(
                     "/users/{}/likes/tracks/{}",
                     self.uid()?,
                     if liked { "add-multiple" } else { "remove" }
                 )))
-                .form(&[("track-ids", id)]),
+                .form(&[("track-ids", id)])
+                .send(),
         )?;
         self.update_cached_like(id, liked);
         Ok(())
@@ -507,29 +686,168 @@ impl Backend {
             }
         }
     }
-    pub fn stream(&self, id: &str) -> Result<String> {
+    pub fn stream(&self, id: &str) -> Result<AudioStream> {
         if self.demo {
-            return Ok(format!("demo://{id}"));
+            return Ok(AudioStream {
+                urls: vec![format!("demo://{id}")],
+                format: "MP3",
+            });
         }
-        let v = self.get(&format!("/tracks/{id}/download-info"))?;
-        let best = list(&v)
+        if let Some(stream) = self.file_info(id, "lossless", "flac,flac-mp4,mp3") {
+            return Ok(stream);
+        }
+        self.mp3_stream(id)
+    }
+
+    fn file_info(&self, id: &str, quality: &str, codecs: &str) -> Option<AudioStream> {
+        // Matches the signed file-info request in MarshalX/yandex-music-api.
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs()
+            .to_string();
+        let signature = sign(
+            b"kzqU4XhfCaY6B6JTHODeq5",
+            &format!("{timestamp}{id}{quality}{}raw", codecs.replace(',', "")),
+            &general_purpose::STANDARD_NO_PAD,
+        );
+        let request = self
+            .http
+            .get(Self::url("/get-file-info"))
+            .timeout(Duration::from_secs(5))
+            .header(
+                "X-Yandex-Music-Client",
+                "YandexMusicDesktopAppWindows/5.95.0",
+            )
+            .query(&[
+                ("ts", timestamp.as_str()),
+                ("trackId", id),
+                ("quality", quality),
+                ("codecs", codecs),
+                ("transports", "raw"),
+                ("sign", &signature),
+            ]);
+        file_info_stream(&self.read_response(request).ok()?)
+    }
+
+    pub(crate) fn mp3_stream(&self, id: &str) -> Result<AudioStream> {
+        if let Some(stream) = self.file_info(id, "nq", "mp3") {
+            return Ok(stream);
+        }
+        // Download descriptors contain short-lived URLs. Always request fresh ones.
+        let v = self.read_response(
+            self.http
+                .get(Self::url(&format!("/tracks/{id}/download-info")))
+                .timeout(Duration::from_secs(5)),
+        )?;
+        let mut variants: Vec<_> = list(&v)
             .iter()
             .filter(|v| v["codec"] == "mp3" && v["preview"].as_bool() != Some(true))
-            .max_by_key(|v| v["bitrateInKbps"].as_u64().unwrap_or(0))
-            .context("Нет доступного MP3 потока. Проверьте подписку и регион")?;
-        let url = best["downloadInfoUrl"]
-            .as_str()
-            .context("Нет адреса потока")?;
+            .filter_map(|v| {
+                let url = https_url(v["downloadInfoUrl"].as_str()?)?;
+                Some((v["bitrateInKbps"].as_u64().unwrap_or(0), url))
+            })
+            .collect();
+        variants.sort_by_key(|(bitrate, _)| std::cmp::Reverse(*bitrate));
+        let mut error = anyhow!("Нет доступного MP3-потока. Проверьте подписку и регион");
+        for (_, url) in variants {
+            match self.mp3_url(url) {
+                Ok(url) => {
+                    return Ok(AudioStream {
+                        urls: vec![url],
+                        format: "MP3",
+                    });
+                }
+                Err(failure) => error = failure,
+            }
+        }
+        Err(error)
+    }
+
+    fn mp3_url(&self, url: reqwest::Url) -> Result<String> {
         // A separate client prevents OAuth credentials from reaching the CDN.
-        let xml = Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()?
+        let (first, fallback) = if self.prefers_direct() {
+            (&self.stream_info_direct_http, &self.stream_info_http)
+        } else {
+            (&self.stream_info_http, &self.stream_info_direct_http)
+        };
+        let response = match first.get(url.clone()).send() {
+            Err(error) if error.is_connect() || error.is_timeout() => fallback.get(url).send(),
+            result => result,
+        };
+        let xml = response
+            .and_then(Response::error_for_status)
+            .and_then(Response::text)
+            .map_err(|error| {
+                let reason = if let Some(status) = error.status() {
+                    format!("HTTP {status}")
+                } else if error.is_timeout() {
+                    "сервер не ответил вовремя".into()
+                } else {
+                    "сбой соединения с сервером".into()
+                };
+                anyhow!("Не удалось получить ссылку на MP3: {reason}")
+            })?;
+        direct_link(&xml).context("Не удалось прочитать адрес MP3 в ответе аудиосервера")
+    }
+
+    pub fn lyrics(&self, id: &str) -> Result<Option<Lyrics>> {
+        let lrc = self.lyrics_body(id, "LRC");
+        if let Ok(Some(body)) = &lrc
+            && let Some(lyrics) = Lyrics::lrc(body)
+        {
+            return Ok(Some(lyrics));
+        }
+        match self.lyrics_body(id, "TEXT") {
+            Ok(Some(body)) => Ok(Lyrics::plain(&body)),
+            Ok(None) => lrc.map(|_| None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn lyrics_body(&self, id: &str, format: &str) -> Result<Option<String>> {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_secs()
+            .to_string();
+        let track_id = id.split(':').next().unwrap_or(id);
+        let signature = sign(
+            b"p93jhgh689SBReK6ghtw62",
+            &format!("{track_id}{timestamp}"),
+            &general_purpose::STANDARD,
+        );
+        let path = format!("/tracks/{id}/lyrics");
+        let response = self.send_read(
+            self.http
+                .get(Self::url(&path))
+                .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+                .query(&[
+                    ("format", format),
+                    ("timeStamp", timestamp.as_str()),
+                    ("sign", &signature),
+                ]),
+        )?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let json = Self::response(Ok(response))?;
+        let Some(url) = json["downloadUrl"].as_str().and_then(https_url) else {
+            return Ok(None);
+        };
+        let mut text = String::new();
+        const LIMIT: u64 = 512 * 1024;
+        self.stream_info_http
             .get(url)
             .send()
-            .map_err(|_| anyhow!("Не удалось получить аудиопоток"))?
-            .error_for_status()?
-            .text()?;
-        direct_link(&xml)
+            .and_then(Response::error_for_status)
+            .map_err(yandex_request_error)?
+            .take(LIMIT + 1)
+            .read_to_string(&mut text)
+            .context("Не удалось прочитать текст песни")?;
+        if text.len() as u64 > LIMIT {
+            bail!("Текст песни слишком большой");
+        }
+        Ok(Some(text))
     }
     fn demo_page(&self, route: Route) -> Result<Page> {
         let tracks = demo_tracks();
@@ -573,6 +891,7 @@ impl Backend {
                 p.title = "Ваши плейлисты".into();
                 for (kind, title) in [("1", "Night Drive"), ("2", "Chill & Focus")] {
                     p.items.push(Item::Playlist(Playlist {
+                        source: crate::model::Mode::Yandex,
                         uid: "demo".into(),
                         kind: kind.into(),
                         title: title.into(),
@@ -601,14 +920,28 @@ impl Backend {
                         .map(Item::Track),
                 );
             }
-            Route::Artist(id) => {
+            Route::Artist(id) | Route::ArtistTracks(id) => {
                 let a = tracks
                     .iter()
                     .flat_map(|t| &t.artists)
                     .find(|a| a.id == id)
                     .cloned()
                     .context("Исполнитель не найден")?;
-                p.title = a.name;
+                if matches!(p.route, Route::ArtistTracks(_)) {
+                    p.title = format!("Все треки · {}", a.name);
+                    p.items = tracks
+                        .into_iter()
+                        .filter(|t| t.artists.iter().any(|a| a.id == id))
+                        .map(Item::Track)
+                        .collect();
+                    p.description = format!(
+                        "{} треков · Enter — слушать · Esc — к артисту",
+                        p.items.len()
+                    );
+                    return Ok(p);
+                }
+                p.title = a.name.clone();
+                p.items.push(Item::ArtistTracks(a));
                 p.description = "ИСПОЛНИТЕЛЬ · Electronic · Indie\nНочные маршруты и тёплый аналоговый звук.\nПопулярные треки / дискография / похожие исполнители · w — радио".into();
                 let own: Vec<_> = tracks
                     .iter()
@@ -660,6 +993,9 @@ impl Backend {
                     .map(Item::Track)
                     .collect();
             }
+            Route::MixedLibrary | Route::MixedPlaylist(_) | Route::SpotifyPlaylist(_) => {
+                unreachable!("non-Yandex library route")
+            }
             Route::Queue => {
                 p.title = "Очередь воспроизведения".into();
             }
@@ -683,7 +1019,9 @@ fn direct_link(xml: &str) -> Result<String> {
         bail!("Некорректный адрес аудиосервера");
     }
     let sign = md5::compute(format!("XGRlBW9FXlekgbPrRHuSiA{}{salt}", &path[1..]));
-    Ok(format!("https://{host}/get-mp3/{sign:x}/{ts}{path}"))
+    https_url(&format!("https://{host}/get-mp3/{sign:x}/{ts}{path}"))
+        .map(String::from)
+        .context("Некорректный адрес аудиосервера")
 }
 pub fn demo_tracks() -> Vec<Track> {
     [
@@ -703,6 +1041,7 @@ pub fn demo_tracks() -> Vec<Track> {
     .iter()
     .enumerate()
     .map(|(i, (title, name, record, secs))| Track {
+        source: crate::model::Mode::Yandex,
         id: (i + 1).to_string(),
         title: (*title).into(),
         artists: vec![Artist {
@@ -721,6 +1060,27 @@ pub fn demo_tracks() -> Vec<Track> {
 }
 
 pub fn login() -> Result<()> {
+    crate::config::login_yandex(&crate::config::dir(), || {
+        login_device(&tokio_util::sync::CancellationToken::new(), |code| {
+            println!(
+                "Откройте {}\nКод: {}\nОжидание входа… Ctrl+C — отмена",
+                code.url, code.code
+            );
+        })
+    })?;
+    println!("Вход выполнен. Запустите ymtui.");
+    Ok(())
+}
+
+pub struct DeviceCode {
+    pub url: String,
+    pub code: String,
+}
+
+pub fn login_device(
+    cancel: &tokio_util::sync::CancellationToken,
+    show_code: impl FnOnce(DeviceCode),
+) -> Result<String> {
     let http = Client::builder().timeout(Duration::from_secs(20)).build()?;
     let client_id = "23cabbbdc6cd418abb4b39c32c41195d";
     let code: Value = http
@@ -739,14 +1099,30 @@ pub fn login() -> Result<()> {
         .as_str()
         .or(code["verification_url"].as_str())
         .unwrap_or("https://oauth.yandex.ru/device");
-    println!(
-        "Откройте {url}\nКод: {}\nОжидание входа… Ctrl+C — отмена",
-        code["user_code"].as_str().unwrap_or("")
-    );
-    let deadline = Instant::now() + Duration::from_secs(code["expires_in"].as_u64().unwrap_or(300));
-    let mut interval = code["interval"].as_u64().unwrap_or(5).max(1);
+    show_code(DeviceCode {
+        url: url.to_owned(),
+        code: code["user_code"]
+            .as_str()
+            .context("Яндекс не выдал код входа")?
+            .to_owned(),
+    });
+    let deadline =
+        Instant::now() + Duration::from_secs(code["expires_in"].as_u64().unwrap_or(300).min(1800));
+    let mut interval = code["interval"].as_u64().unwrap_or(5).clamp(1, 60);
     while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_secs(interval));
+        let next = (Instant::now() + Duration::from_secs(interval)).min(deadline);
+        while Instant::now() < next && !cancel.is_cancelled() {
+            std::thread::sleep(
+                next.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(100)),
+            );
+        }
+        if cancel.is_cancelled() {
+            bail!("Вход отменён");
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
         let v: Value = http
             .post("https://oauth.yandex.ru/token")
             .form(&[
@@ -758,14 +1134,12 @@ pub fn login() -> Result<()> {
             .send()?
             .json()?;
         if let Some(token) = v["access_token"].as_str() {
-            crate::config::save_token(token)?;
-            println!("Вход выполнен. Запустите ymtui.");
-            return Ok(());
+            return Ok(token.to_owned());
         }
         match v["error"].as_str() {
             Some("authorization_pending") => (),
-            Some("slow_down") => interval += 5,
-            _ => bail!("Вход отклонён или код истёк. Повторите ymtui --login"),
+            Some("slow_down") => interval = (interval + 5).min(60),
+            _ => bail!("Вход отклонён или код истёк. Запросите новый код"),
         }
     }
     bail!("Время ожидания входа истекло")
@@ -774,6 +1148,52 @@ pub fn login() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn catalog_read_falls_back_when_proxy_connection_fails() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+
+        let closed_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_address = closed_proxy.local_addr().unwrap();
+        drop(closed_proxy);
+
+        let mut backend = Backend::new(Some("test-token"), false).unwrap();
+        backend.http = Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{proxy_address}")).unwrap())
+            .connect_timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/tracks", server.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = BufReader::new(&stream).lines();
+            assert_eq!(request.next().unwrap().unwrap(), "GET /tracks HTTP/1.1");
+            assert!(
+                request
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .any(|line| line.eq_ignore_ascii_case("authorization: OAuth test-token"))
+            );
+            let body = r#"{"result":["track"]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let result = backend.read_response(backend.http.get(url)).unwrap();
+        assert_eq!(result, json!(["track"]));
+        assert!(backend.prefers_direct());
+        handle.join().unwrap();
+    }
     #[test]
     fn track_cache_preserves_requested_order_without_network() {
         let backend = Backend::new(None, false).unwrap();
@@ -875,5 +1295,41 @@ mod tests {
             format!("https://cdn.yandex.net/get-mp3/{sig:x}/123/abc")
         );
         assert!(direct_link("<x/>").is_err());
+    }
+
+    #[test]
+    fn file_info_distinguishes_flac_mp3_and_unsupported_streams() {
+        let mut response = json!({"downloadInfo": {
+            "codec": "flac",
+            "quality": "lossless",
+            "transport": "raw",
+            "url": "https://example.com/audio.flac",
+            "urls": [
+                "http://example.com/insecure.flac",
+                "https://example.com/audio.flac",
+                "https://user@example.com/audio.flac",
+                "https://mirror.example.com/audio.flac"
+            ]
+        }});
+        let stream = file_info_stream(&response).unwrap();
+        assert_eq!(stream.format, "FLAC");
+        assert_eq!(
+            stream.urls,
+            [
+                "https://example.com/audio.flac",
+                "https://mirror.example.com/audio.flac"
+            ]
+        );
+
+        response["downloadInfo"]["codec"] = json!("flac-mp4");
+        assert_eq!(file_info_stream(&response).unwrap().format, "FLAC");
+        response["downloadInfo"]["codec"] = json!("mp3");
+        response["downloadInfo"]["quality"] = json!("hq");
+        response["downloadInfo"]["url"] = json!("https://example.com/audio.mp3");
+        response["downloadInfo"]["urls"] = json!([]);
+        assert_eq!(file_info_stream(&response).unwrap().format, "MP3");
+        response["downloadInfo"]["transport"] = json!("encraw");
+        assert!(file_info_stream(&response).is_none());
+        assert!(file_info_stream(&json!({})).is_none());
     }
 }
